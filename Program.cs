@@ -6,8 +6,6 @@ using System.Text;
 using FinanceAPI.Data;
 using FinanceAPI.Models;
 using FinanceAPI.Services;
-using FinanceAPI.Events;
-using FinanceAPI.Middleware;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -17,11 +15,11 @@ builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(connectionString)
 );
 
-// Register HttpContextAccessor (for accessing HttpContext in services)
-builder.Services.AddHttpContextAccessor();
-
 // Register OrderService as Scoped
 builder.Services.AddScoped<OrderService>();
+
+// Register IMemoryCache for in-memory caching
+builder.Services.AddMemoryCache();
 
 // Register Identity framework
 builder.Services.AddIdentity<User, IdentityRole<int>>()
@@ -62,12 +60,6 @@ builder.Services.AddScoped<IAuthService, AuthService>();
 // Register token service
 builder.Services.AddSingleton<ITokenService, TokenService>();
 
-// Register Kafka producer (scoped - one per HTTP request)
-builder.Services.AddScoped<IKafkaProducer, KafkaProducer>();
-
-// Register Kafka consumer as background service (runs for app lifetime)
-builder.Services.AddHostedService<OrderEventConsumer>();
-
 // Register controllers
 builder.Services.AddControllers();
 
@@ -75,9 +67,6 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 var app = builder.Build();
-
-// Add Correlation ID middleware (early in pipeline, before other middleware)
-app.UseCorrelationId();
 
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())

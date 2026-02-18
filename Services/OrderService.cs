@@ -1,8 +1,8 @@
 using FinanceAPI.Data;
 using FinanceAPI.Dtos;
 using FinanceAPI.Models;
-using FinanceAPI.Events;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace FinanceAPI.Services;
 
@@ -21,20 +21,12 @@ namespace FinanceAPI.Services;
 public class OrderService
 {
     private readonly AppDbContext _db;
-    private readonly IKafkaProducer _kafkaProducer;
-    private readonly ILogger<OrderService> _logger;
-    private readonly IHttpContextAccessor _httpContextAccessor;
+    private readonly IMemoryCache _cache;
     
-    public OrderService(
-        AppDbContext db,
-        IKafkaProducer kafkaProducer,
-        ILogger<OrderService> logger,
-        IHttpContextAccessor httpContextAccessor)
+    public OrderService(AppDbContext db, IMemoryCache cache)
     {
         _db = db;
-        _kafkaProducer = kafkaProducer;
-        _logger = logger;
-        _httpContextAccessor = httpContextAccessor;
+        _cache = cache;
     }
 
     /// <summary>
@@ -90,56 +82,94 @@ public class OrderService
         _db.Orders.Add(order);
         await _db.SaveChangesAsync();
 
-        // Publish order created event to Kafka
-        // Try to get correlation ID from middleware, fallback to new GUID if not found
-        var correlationId = _httpContextAccessor.HttpContext?.Items["CorrelationID"] as string
-            ?? Guid.NewGuid().ToString();
-        
-        var orderEvent = new OrderCreatedEvent
-        {
-            OrderId = order.Id,
-            CustomerId = order.AccountId,
-            Total = order.TotalValue,
-            CreatedAt = DateTime.UtcNow,
-            CorrelationId = correlationId
-        };
-
-        try
-        {
-            await _kafkaProducer.PublishEventAsync(orderEvent, "orders", $"order-{order.Id}");
-            _logger.LogInformation("Published OrderCreatedEvent for order {orderId} with correlation {correlationId}",
-                order.Id, correlationId);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to publish OrderCreatedEvent for order {orderId}", order.Id);
-            // Note: we don't re-throw here - order is already saved to DB
-            // In production, consider an outbox pattern for guaranteed delivery
-        }
-
         // Map entity → response DTO
         return MapToResponse(order);
     }
 
     /// <summary>
-    /// Fetch order by ID (for GET endpoint later)
-    /// AsNoTracking() = read-only, better performance since we don't modify
+    /// Fetch order by ID with caching
+    /// 
+    /// Cache strategy:
+    /// 1. Check cache first → return if HIT
+    /// 2. Query DB on MISS
+    /// 3. Store result in cache for 5 minutes
+    /// 4. Return result
+    /// 
+    /// Benefits:
+    /// - Repeated requests for same order don't hit DB
+    /// - 5-minute TTL (Time To Live) prevents stale data
+    /// - Automatic logging for observability
     /// </summary>
     public async Task<OrderResponse?> GetOrderByIdAsync(int orderId)
     {
+        // Generate cache key: "order-123"
+        string cacheKey = CacheKeys.GetOrderByIdKey(orderId);
+        
+        // Step 1: Check cache
+        if (_cache.TryGetValue(cacheKey, out var cachedOrder))
+        {
+            // Cache HIT - return immediately without DB query
+            Console.WriteLine($"[CACHE HIT] Order {orderId}");
+            return (OrderResponse?)cachedOrder;
+        }
+        
+        // Step 2: Cache MISS - query database
+        Console.WriteLine($"[CACHE MISS] Order {orderId} - querying DB");
+        
         var order = await _db.Orders
             .AsNoTracking()
             .Include(o => o.Items)
             .FirstOrDefaultAsync(o => o.Id == orderId);
         
-        return order is null ? null : MapToResponse(order);
+        if (order is null)
+        {
+            return null;  // Not found in DB, don't cache
+        }
+        
+        // Step 3: Convert to response DTO
+        var response = MapToResponse(order);
+        
+        // Step 4: Store in cache with 5-minute expiration
+        var cacheOptions = new MemoryCacheEntryOptions()
+            .SetAbsoluteExpiration(TimeSpan.FromMinutes(5));  // Expires after 5 min
+        
+        _cache.Set(cacheKey, response, cacheOptions);
+        Console.WriteLine($"[CACHE SET] Order {orderId} cached for 5 minutes");
+        
+        // Step 5: Return result
+        return response;
     }
 
     /// <summary>
-    /// Fetch all orders for an account (for list endpoint later)
+    /// Fetch all orders for an account with caching
+    /// 
+    /// Cache strategy: (Same as GetOrderByIdAsync)
+    /// 1. Check cache first → return if HIT
+    /// 2. Query DB on MISS
+    /// 3. Store result in cache for 10 minutes
+    /// 4. Return result
+    /// 
+    /// Why 10 minutes vs 5?
+    /// - List of orders changes less frequently than individual order details
+    /// - Account's order list is stable for longer periods
+    /// - Reduces DB queries for list endpoints
     /// </summary>
     public async Task<List<OrderResponse>> GetUserOrdersAsync(int accountId)
     {
+        // Generate cache key: "orders-account-456"
+        string cacheKey = CacheKeys.GetOrdersByAccountIdKey(accountId);
+        
+        // Step 1: Check cache
+        if (_cache.TryGetValue(cacheKey, out var cachedOrders))
+        {
+            // Cache HIT - return cached list immediately
+            Console.WriteLine($"[CACHE HIT] Orders for account {accountId}");
+            return (List<OrderResponse>?)cachedOrders ?? new List<OrderResponse>();
+        }
+        
+        // Step 2: Cache MISS - query database
+        Console.WriteLine($"[CACHE MISS] Orders for account {accountId} - querying DB");
+        
         var orders = await _db.Orders
             .AsNoTracking()
             .Include(o => o.Items)
@@ -147,7 +177,18 @@ public class OrderService
             .OrderByDescending(o => o.CreatedAt)
             .ToListAsync();
         
-        return orders.Select(MapToResponse).ToList();
+        // Step 3: Convert to response DTOs
+        var responses = orders.Select(MapToResponse).ToList();
+        
+        // Step 4: Store in cache with 10-minute expiration (longer TTL for lists)
+        var cacheOptions = new MemoryCacheEntryOptions()
+            .SetAbsoluteExpiration(TimeSpan.FromMinutes(10));  // 10-min TTL for list
+        
+        _cache.Set(cacheKey, responses, cacheOptions);
+        Console.WriteLine($"[CACHE SET] Orders for account {accountId} cached for 10 minutes");
+        
+        // Step 5: Return result
+        return responses;
     }
 
     // ===================== Helper Methods =====================
