@@ -1,6 +1,7 @@
 using FinanceAPI.Data;
 using FinanceAPI.Dtos;
 using FinanceAPI.Models;
+using FinanceAPI.Events;
 using Microsoft.EntityFrameworkCore;
 
 namespace FinanceAPI.Services;
@@ -20,8 +21,21 @@ namespace FinanceAPI.Services;
 public class OrderService
 {
     private readonly AppDbContext _db;
+    private readonly IKafkaProducer _kafkaProducer;
+    private readonly ILogger<OrderService> _logger;
+    private readonly IHttpContextAccessor _httpContextAccessor;
     
-    public OrderService(AppDbContext db) => _db = db;
+    public OrderService(
+        AppDbContext db,
+        IKafkaProducer kafkaProducer,
+        ILogger<OrderService> logger,
+        IHttpContextAccessor httpContextAccessor)
+    {
+        _db = db;
+        _kafkaProducer = kafkaProducer;
+        _logger = logger;
+        _httpContextAccessor = httpContextAccessor;
+    }
 
     /// <summary>
     /// Create a new order with validation and transaction handling.
@@ -75,6 +89,33 @@ public class OrderService
         // AddAsync is for async operations; SaveChangesAsync commits the transaction
         _db.Orders.Add(order);
         await _db.SaveChangesAsync();
+
+        // Publish order created event to Kafka
+        // Try to get correlation ID from middleware, fallback to new GUID if not found
+        var correlationId = _httpContextAccessor.HttpContext?.Items["CorrelationID"] as string
+            ?? Guid.NewGuid().ToString();
+        
+        var orderEvent = new OrderCreatedEvent
+        {
+            OrderId = order.Id,
+            CustomerId = order.AccountId,
+            Total = order.TotalValue,
+            CreatedAt = DateTime.UtcNow,
+            CorrelationId = correlationId
+        };
+
+        try
+        {
+            await _kafkaProducer.PublishEventAsync(orderEvent, "orders", $"order-{order.Id}");
+            _logger.LogInformation("Published OrderCreatedEvent for order {orderId} with correlation {correlationId}",
+                order.Id, correlationId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to publish OrderCreatedEvent for order {orderId}", order.Id);
+            // Note: we don't re-throw here - order is already saved to DB
+            // In production, consider an outbox pattern for guaranteed delivery
+        }
 
         // Map entity → response DTO
         return MapToResponse(order);

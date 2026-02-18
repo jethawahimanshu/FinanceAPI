@@ -101,7 +101,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"accountId\": 1,\n  \"orderType\": \"BUY\",\n  \"status\": \"OPEN\",\n  \"totalValue\": 1000,\n  \"items\": [\n    {\n      \"securitySymbol\": \"AAPL\",\n      \"quantity\": 10,\n      \"pricePerShare\": 100,\n      \"itemTotal\": 1000\n    }\n  ]\n}"
+              "raw": "{\n  \"accountId\": 1,\n  \"orderType\": \"BUY\",\n  \"items\": [\n    {\n      \"securitySymbol\": \"AAPL\",\n      \"quantity\": 10,\n      \"pricePerShare\": 100\n    }\n  ]\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/api/orders",
